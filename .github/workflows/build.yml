@@ -1,0 +1,123 @@
+name: Build VST3 (Windows & macOS Universal)
+
+on:
+  push:
+    branches: [main, master]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  CRATE_NAME: qivi_6176
+  PLUGIN_NAME: QIVI 6176
+
+jobs:
+  build-windows:
+    name: Windows (x86_64-pc-windows-msvc)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+          components: clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run tests
+        run: cargo test --workspace
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Build VST3 bundle
+        run: cargo xtask bundle ${{ env.CRATE_NAME }} --release --target x86_64-pc-windows-msvc
+
+      - name: Package Windows VST3 artifact
+        shell: pwsh
+        run: |
+          $bundlePath = "target/bundled/$env:PLUGIN_NAME.vst3"
+          if (-not (Test-Path $bundlePath)) {
+            throw "Expected VST3 bundle not found at $bundlePath"
+          }
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Compress-Archive -Path $bundlePath -DestinationPath "dist/QIVI-6176-windows-x86_64-vst3.zip" -Force
+
+      - name: Upload Windows VST3 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: QIVI-6176-windows-x86_64-vst3
+          path: dist/QIVI-6176-windows-x86_64-vst3.zip
+          if-no-files-found: error
+
+  build-macos-universal:
+    name: macOS Universal (arm64 + x86_64)
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain & macOS targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+          components: clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run tests
+        run: cargo test --workspace
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Build Apple Silicon (aarch64-apple-darwin) VST3
+        run: |
+          cargo xtask bundle "${CRATE_NAME}" --release --target aarch64-apple-darwin
+          rm -rf "/tmp/${PLUGIN_NAME}-arm64.vst3"
+          cp -R "target/bundled/${PLUGIN_NAME}.vst3" "/tmp/${PLUGIN_NAME}-arm64.vst3"
+
+      - name: Build Intel (x86_64-apple-darwin) VST3
+        run: |
+          cargo xtask bundle "${CRATE_NAME}" --release --target x86_64-apple-darwin
+          rm -rf "/tmp/${PLUGIN_NAME}-x86_64.vst3"
+          cp -R "target/bundled/${PLUGIN_NAME}.vst3" "/tmp/${PLUGIN_NAME}-x86_64.vst3"
+
+      - name: Merge Universal binary with lipo & ad-hoc codesign
+        run: |
+          mkdir -p dist
+          rm -rf "dist/${PLUGIN_NAME}.vst3"
+          cp -R "/tmp/${PLUGIN_NAME}-arm64.vst3" "dist/${PLUGIN_NAME}.vst3"
+
+          ARM64_BIN="/tmp/${PLUGIN_NAME}-arm64.vst3/Contents/MacOS/${PLUGIN_NAME}"
+          X86_64_BIN="/tmp/${PLUGIN_NAME}-x86_64.vst3/Contents/MacOS/${PLUGIN_NAME}"
+          UNIVERSAL_BIN="dist/${PLUGIN_NAME}.vst3/Contents/MacOS/${PLUGIN_NAME}"
+
+          lipo -create "${ARM64_BIN}" "${X86_64_BIN}" -output "${UNIVERSAL_BIN}"
+
+          echo "Verifying Universal architectures:"
+          lipo -info "${UNIVERSAL_BIN}"
+          lipo -archs "${UNIVERSAL_BIN}" | grep -q "arm64"
+          lipo -archs "${UNIVERSAL_BIN}" | grep -q "x86_64"
+
+          codesign --force --deep --sign - "dist/${PLUGIN_NAME}.vst3"
+          codesign --verify --deep --strict --verbose=2 "dist/${PLUGIN_NAME}.vst3"
+
+      - name: Package macOS Universal VST3 artifact
+        run: |
+          ditto -c -k --sequesterRsrc --keepParent \
+            "dist/${PLUGIN_NAME}.vst3" \
+            "dist/QIVI-6176-macos-universal-vst3.zip"
+
+      - name: Upload macOS Universal VST3 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: QIVI-6176-macos-universal-vst3
+          path: dist/QIVI-6176-macos-universal-vst3.zip
+          if-no-files-found: error

@@ -1,0 +1,25 @@
+[workspace]
+members = ["xtask"]
+
+[package]
+name = "qivi_6176"
+version = "0.1.0"
+edition = "2021"
+authors = ["QIVI Audio"]
+license = "GPL-3.0-or-later"
+description = "Analog 6176-inspired channel strip VST3 plugin (610-B Pre/EQ, 1176LN FET, LA-2A Opto)"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+nih_plug = { git = "https://github.com/robbert-vdh/nih-plug.git" }
+
+[profile.release]
+lto = "thin"
+strip = "symbols"
+
+[profile.profiling]
+inherits = "release"
+debug = true
+strip = "none"
