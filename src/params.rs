@@ -1,4 +1,9 @@
 use nih_plug::prelude::*;
+use nih_plug_egui::EguiState;
+use std::sync::Arc;
+
+pub const EDITOR_WIDTH: u32 = 1080;
+pub const EDITOR_HEIGHT: u32 = 380;
 
 #[derive(Enum, PartialEq, Eq, Clone, Copy, Debug)]
 pub enum PreImpedance {
@@ -136,6 +141,9 @@ pub enum OversamplingMode {
 
 #[derive(Params)]
 pub struct ChannelStripParams {
+    #[persist = "editor-state"]
+    pub editor_state: Arc<EguiState>,
+
     // === KHOANG 1: 610-B PREAMP & EQ (12 params) ===
     #[id = "pre_in"]
     pub pre_in: BoolParam,
@@ -211,6 +219,8 @@ pub struct ChannelStripParams {
 impl Default for ChannelStripParams {
     fn default() -> Self {
         Self {
+            editor_state: EguiState::from_size(EDITOR_WIDTH, EDITOR_HEIGHT),
+
             // --- 610-B ---
             pre_in: BoolParam::new("Pre In", true),
             pre_gain: FloatParam::new(

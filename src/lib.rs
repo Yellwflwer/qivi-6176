@@ -2,15 +2,18 @@ use nih_plug::prelude::*;
 use std::sync::{atomic::Ordering, Arc};
 
 mod dsp;
+mod editor;
 mod params;
 
+use dsp::ChannelStripDsp;
 use params::ChannelStripParams;
 
 pub struct Qivi6176 {
     params: Arc<ChannelStripParams>,
-    /// Lock-free telemetry for the 1176LN VU meter (GR or Output level).
+    dsp: ChannelStripDsp,
+    /// Lock-free telemetry for the 1176LN VU meter (dB relative to 0 VU).
     fet_vu_meter: Arc<AtomicF32>,
-    /// Lock-free telemetry for the LA-2A VU meter (GR or Output level).
+    /// Lock-free telemetry for the LA-2A VU meter (dB relative to 0 VU).
     opto_vu_meter: Arc<AtomicF32>,
 }
 
@@ -18,8 +21,9 @@ impl Default for Qivi6176 {
     fn default() -> Self {
         Self {
             params: Arc::new(ChannelStripParams::default()),
-            fet_vu_meter: Arc::new(AtomicF32::new(0.0)),
-            opto_vu_meter: Arc::new(AtomicF32::new(0.0)),
+            dsp: ChannelStripDsp::new(),
+            fet_vu_meter: Arc::new(AtomicF32::new(dsp::vu_meter::VU_MIN_DB)),
+            opto_vu_meter: Arc::new(AtomicF32::new(dsp::vu_meter::VU_MIN_DB)),
         }
     }
 }
@@ -54,46 +58,64 @@ impl Plugin for Qivi6176 {
         self.params.clone()
     }
 
+    fn editor(&mut self, _async_executor: AsyncExecutor<Self>) -> Option<Box<dyn Editor>> {
+        editor::create(
+            self.params.clone(),
+            self.fet_vu_meter.clone(),
+            self.opto_vu_meter.clone(),
+        )
+    }
+
     fn initialize(
         &mut self,
         _audio_io_layout: &AudioIOLayout,
-        _buffer_config: &BufferConfig,
+        buffer_config: &BufferConfig,
         context: &mut impl InitContext<Self>,
     ) -> bool {
-        context.set_latency_samples(0);
+        let is_offline = buffer_config.process_mode == ProcessMode::Offline;
+        let latency = self
+            .dsp
+            .initialize(buffer_config.sample_rate, is_offline, &self.params);
+        context.set_latency_samples(latency);
         true
     }
 
     fn reset(&mut self) {
-        self.fet_vu_meter.store(0.0, Ordering::Relaxed);
-        self.opto_vu_meter.store(0.0, Ordering::Relaxed);
+        self.dsp.reset();
+        self.dsp.snap_switches(&self.params);
+        self.fet_vu_meter
+            .store(dsp::vu_meter::VU_MIN_DB, Ordering::Relaxed);
+        self.opto_vu_meter
+            .store(dsp::vu_meter::VU_MIN_DB, Ordering::Relaxed);
     }
 
     fn process(
         &mut self,
         buffer: &mut Buffer,
         _aux: &mut AuxiliaryBuffers,
-        _context: &mut impl ProcessContext<Self>,
+        context: &mut impl ProcessContext<Self>,
     ) -> ProcessStatus {
-        let mut block_peak: f32 = 0.0;
-
-        for channel_samples in buffer.iter_samples() {
-            for sample in channel_samples {
-                let abs_sample = sample.abs();
-                if abs_sample.is_finite() && abs_sample > block_peak {
-                    block_peak = abs_sample;
-                }
-            }
+        let channels = buffer.channels();
+        if channels == 0 || buffer.samples() == 0 {
+            return ProcessStatus::Normal;
         }
 
-        // Flush tiny denormal magnitudes to zero before publishing telemetry.
-        if block_peak < 1.0e-20 {
-            block_peak = 0.0;
+        let slices = buffer.as_slice();
+        let telemetry = if channels >= 2 {
+            let (first, rest) = slices.split_at_mut(1);
+            self.dsp.process_stereo(first[0], rest[0], &self.params)
+        } else {
+            self.dsp.process_mono(slices[0], &self.params)
+        };
+
+        if telemetry.latency_changed {
+            context.set_latency_samples(telemetry.latency_samples);
         }
 
-        // Pass-through stage: publish block peak to both lock-free VU atomics.
-        self.fet_vu_meter.store(block_peak, Ordering::Relaxed);
-        self.opto_vu_meter.store(block_peak, Ordering::Relaxed);
+        self.fet_vu_meter
+            .store(telemetry.fet_vu_db, Ordering::Relaxed);
+        self.opto_vu_meter
+            .store(telemetry.opto_vu_db, Ordering::Relaxed);
 
         ProcessStatus::Normal
     }
@@ -120,10 +142,317 @@ mod vst3_export {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::params::{ChannelMode, HighFreq, LowFreq, OversamplingMode};
+    use std::f64::consts::{PI, SQRT_2};
+
+    fn float_p(val: f32, min: f32, max: f32) -> FloatParam {
+        FloatParam::new("test", val, FloatRange::Linear { min, max })
+    }
+
+    /// Mimics nih-plug's VST3 wrapper smoother initialization for direct DSP unit tests.
+    fn init_test_smoothers(params: &ChannelStripParams) {
+        params.pre_gain.smoothed.reset(params.pre_gain.value());
+        params.pre_level.smoothed.reset(params.pre_level.value());
+        params
+            .eq_low_gain
+            .smoothed
+            .reset(params.eq_low_gain.value());
+        params
+            .eq_high_gain
+            .smoothed
+            .reset(params.eq_high_gain.value());
+        params
+            .headroom_db
+            .smoothed
+            .reset(params.headroom_db.value());
+        params.mix.smoothed.reset(params.mix.value());
+    }
+
+    fn rms(samples: &[f32]) -> f64 {
+        let sum_sq: f64 = samples.iter().map(|&x| (x as f64) * (x as f64)).sum();
+        (sum_sq / samples.len().max(1) as f64).sqrt()
+    }
+
+    /// Single-frequency DFT magnitude (Goertzel/complex correlation) on steady-state window.
+    fn dft_magnitude(samples: &[f32], freq_hz: f64, sample_rate: f64) -> f64 {
+        let n = samples.len() as f64;
+        let mut re = 0.0_f64;
+        let mut im = 0.0_f64;
+        for (i, &s) in samples.iter().enumerate() {
+            let angle = 2.0 * PI * freq_hz * (i as f64) / sample_rate;
+            re += (s as f64) * angle.cos();
+            im -= (s as f64) * angle.sin();
+        }
+        2.0 * (re * re + im * im).sqrt() / n
+    }
 
     #[test]
     fn params_default_initializes_31_parameters() {
         let params = ChannelStripParams::default();
         assert_eq!(params.param_map().len(), 31);
+    }
+
+    /// Test 1: Numerical stability with +24 dBFS sine and pre_gain = 10.0 across all oversampling modes.
+    #[test]
+    fn numerical_stability_hot_signal_all_oversampling_modes() {
+        let sr = 48_000.0_f32;
+        let amp_plus_24_dbfs = 10.0_f32.powf(24.0 / 20.0); // ~15.85
+        let modes = [
+            (OversamplingMode::X1, false),
+            (OversamplingMode::X2, false),
+            (OversamplingMode::X4, false),
+            (OversamplingMode::Auto, false), // 2x real-time
+            (OversamplingMode::Auto, true),  // 8x offline
+        ];
+
+        for (mode, is_offline) in modes {
+            let params = ChannelStripParams {
+                pre_in: BoolParam::new("Pre In", true),
+                pre_gain: float_p(10.0, 0.0, 10.0),
+                soft_clip: BoolParam::new("Soft Clip", true),
+                oversampling: EnumParam::new("Oversampling", mode),
+                ..ChannelStripParams::default()
+            };
+
+            let mut dsp = ChannelStripDsp::new();
+            init_test_smoothers(&params);
+            dsp.initialize(sr, is_offline, &params);
+
+            let len = 4096;
+            let mut left = vec![0.0_f32; len];
+            let mut right = vec![0.0_f32; len];
+            for i in 0..len {
+                let s = amp_plus_24_dbfs * (2.0 * PI * 1000.0 * i as f64 / sr as f64).sin() as f32;
+                left[i] = s;
+                right[i] = s;
+            }
+
+            dsp.process_stereo(&mut left, &mut right, &params);
+
+            for (idx, (&l, &r)) in left.iter().zip(right.iter()).enumerate() {
+                assert!(
+                    l.is_finite() && r.is_finite(),
+                    "Non-finite output at sample {idx} for mode={mode:?}, offline={is_offline}: l={l}, r={r}"
+                );
+            }
+        }
+    }
+
+    /// Test 2: 610-B harmonic profile — prominent 2nd harmonic (asymmetric saturation) when pre_gain >= 6.0.
+    #[test]
+    fn preamp_610b_generates_prominent_second_harmonic() {
+        let sr = 48_000.0_f64;
+        let freq = 1_000.0_f64;
+        let params = ChannelStripParams {
+            pre_in: BoolParam::new("Pre In", true),
+            pre_gain: float_p(7.5, 0.0, 10.0),
+            eq_in: BoolParam::new("EQ In", false),
+            oversampling: EnumParam::new("Oversampling", OversamplingMode::X2),
+            ..ChannelStripParams::default()
+        };
+
+        let mut dsp = ChannelStripDsp::new();
+        init_test_smoothers(&params);
+        dsp.initialize(sr as f32, false, &params);
+
+        let len = 9600; // 200 ms = exact integer cycles at 1 kHz / 48 kHz
+        let amp = 10.0_f64.powf(-18.0 / 20.0) * SQRT_2; // 0 VU RMS sine (-18 dBFS)
+        let mut left = vec![0.0_f32; len];
+        let mut right = vec![0.0_f32; len];
+        for i in 0..len {
+            let s = (amp * (2.0 * PI * freq * i as f64 / sr).sin()) as f32;
+            left[i] = s;
+            right[i] = s;
+        }
+
+        dsp.process_stereo(&mut left, &mut right, &params);
+
+        // Analyze last 4800 samples (steady state, exact 100 cycles of 1 kHz)
+        let steady = &left[4800..];
+        let h1 = dft_magnitude(steady, freq, sr);
+        let h2 = dft_magnitude(steady, 2.0 * freq, sr);
+        let h3 = dft_magnitude(steady, 3.0 * freq, sr);
+
+        let h2_db = 20.0 * (h2 / h1).log10();
+        let h3_db = 20.0 * (h3 / h1).log10();
+
+        assert!(
+            h2_db > -35.0,
+            "Expected prominent 2nd harmonic (> -35 dBc) at pre_gain=7.5, got H2={h2_db:.2} dBc (H3={h3_db:.2} dBc)"
+        );
+        assert!(
+            h2 > h3 * 0.5,
+            "Expected rich even harmonic presence relative to 3rd harmonic: H2={h2_db:.2} dBc, H3={h3_db:.2} dBc"
+        );
+    }
+
+    /// Test 3: 610-B ZDF Shelving EQ frequency response (+6 dB at 100 Hz Low Shelf and 10 kHz High Shelf).
+    #[test]
+    fn eq_610b_shelf_frequency_response_accuracy() {
+        let sr = 48_000.0_f64;
+
+        let measure_gain_db = |low_gain: f32, high_gain: f32, test_freq: f64| -> f64 {
+            let params = ChannelStripParams {
+                pre_in: BoolParam::new("Pre In", false),
+                eq_in: BoolParam::new("EQ In", true),
+                eq_stepped: BoolParam::new("EQ Stepped", false),
+                eq_low_freq: EnumParam::new("Low Freq", LowFreq::Hz100),
+                eq_low_gain: float_p(low_gain, -9.0, 9.0),
+                eq_high_freq: EnumParam::new("High Freq", HighFreq::Khz10),
+                eq_high_gain: float_p(high_gain, -9.0, 9.0),
+                oversampling: EnumParam::new("Oversampling", OversamplingMode::X2),
+                ..ChannelStripParams::default()
+            };
+
+            let mut dsp = ChannelStripDsp::new();
+            init_test_smoothers(&params);
+            dsp.initialize(sr as f32, false, &params);
+
+            let len = 14_400; // 300 ms
+            let amp = 0.25_f64;
+            let mut left = vec![0.0_f32; len];
+            let mut right = vec![0.0_f32; len];
+            for i in 0..len {
+                let s = (amp * (2.0 * PI * test_freq * i as f64 / sr).sin()) as f32;
+                left[i] = s;
+                right[i] = s;
+            }
+            dsp.process_stereo(&mut left, &mut right, &params);
+
+            let steady = &left[4800..];
+            let out_mag = dft_magnitude(steady, test_freq, sr);
+            20.0 * (out_mag / amp).log10()
+        };
+
+        // Low Shelf +6 dB @ 100 Hz:
+        // - At corner frequency (100 Hz), analog/Cytomic shelf gain is exact half-gain (+3.0 dB).
+        // - Deep in passband (20 Hz), shelf approaches full +6.0 dB (~+5.75 dB for Q=0.55).
+        let low_at_fc = measure_gain_db(6.0, 0.0, 100.0);
+        let low_plateau = measure_gain_db(6.0, 0.0, 20.0);
+        assert!(
+            (low_at_fc - 3.0).abs() < 0.5,
+            "Low shelf +6 dB @ 100 Hz corner expected ~+3.0 dB, got {low_at_fc:.2} dB"
+        );
+        assert!(
+            (low_plateau - 5.8).abs() < 0.5,
+            "Low shelf +6 dB @ 20 Hz plateau expected ~+5.8 dB, got {low_plateau:.2} dB"
+        );
+
+        // High Shelf +6 dB @ 10 kHz:
+        // - At corner frequency (10 kHz), analog/Cytomic shelf gain is exact half-gain (+3.0 dB).
+        let high_at_fc = measure_gain_db(0.0, 6.0, 10_000.0);
+        let mid_flat = measure_gain_db(6.0, 6.0, 1_000.0);
+        assert!(
+            (high_at_fc - 3.0).abs() < 0.5,
+            "High shelf +6 dB @ 10 kHz corner expected ~+3.0 dB, got {high_at_fc:.2} dB"
+        );
+        assert!(
+            mid_flat.abs() < 0.5,
+            "Midrange (1 kHz) should stay near 0 dB with shelves at 100 Hz / 10 kHz, got {mid_flat:.2} dB"
+        );
+    }
+
+    /// Test 4: M/S channel independence — MidOnly with pure Side signal (L = +x, R = -x)
+    /// must not alter the Side signal through Preamp or EQ.
+    #[test]
+    fn mid_only_preserves_pure_side_signal_untouched() {
+        let sr = 48_000.0_f64;
+        let params = ChannelStripParams {
+            ch_mode: EnumParam::new("Channel Mode", ChannelMode::MidOnly),
+            pre_in: BoolParam::new("Pre In", true),
+            pre_gain: float_p(10.0, 0.0, 10.0),
+            pre_level: float_p(12.0, -18.0, 18.0),
+            eq_in: BoolParam::new("EQ In", true),
+            eq_low_gain: float_p(9.0, -9.0, 9.0),
+            eq_high_gain: float_p(-9.0, -9.0, 9.0),
+            oversampling: EnumParam::new("Oversampling", OversamplingMode::X2),
+            ..ChannelStripParams::default()
+        };
+
+        let mut dsp = ChannelStripDsp::new();
+        init_test_smoothers(&params);
+        let latency = dsp.initialize(sr as f32, false, &params) as usize;
+
+        let len = 2048;
+        let mut orig_l = vec![0.0_f32; len];
+        let mut orig_r = vec![0.0_f32; len];
+        for i in 0..len {
+            let x = 0.4 * (2.0 * PI * 440.0 * i as f64 / sr).sin() as f32;
+            orig_l[i] = x;
+            orig_r[i] = -x; // Pure Side: M = 0, S = x
+        }
+
+        let mut left = orig_l.clone();
+        let mut right = orig_r.clone();
+        dsp.process_stereo(&mut left, &mut right, &params);
+
+        // Compare after latency samples: output must match delayed pure-Side input identically
+        for i in latency..len {
+            let err_l = (left[i] - orig_l[i - latency]).abs();
+            let err_r = (right[i] - orig_r[i - latency]).abs();
+            assert!(
+                err_l < 1.0e-5 && err_r < 1.0e-5,
+                "Pure Side signal was altered in MidOnly mode at sample {i}: err_l={err_l}, err_r={err_r}"
+            );
+        }
+    }
+
+    /// Test 5: Mix phase alignment — at mix = 0.0 across 1x/2x/4x, output is clean and matches
+    /// the original input amplitude and waveform (delayed by reported latency).
+    #[test]
+    fn mix_zero_phase_aligned_across_oversampling_modes() {
+        let sr = 48_000.0_f64;
+
+        for mode in [
+            OversamplingMode::X1,
+            OversamplingMode::X2,
+            OversamplingMode::X4,
+        ] {
+            let params = ChannelStripParams {
+                mix: float_p(0.0, 0.0, 1.0),
+                pre_in: BoolParam::new("Pre In", true),
+                pre_gain: float_p(9.0, 0.0, 10.0),
+                eq_low_gain: float_p(9.0, -9.0, 9.0),
+                oversampling: EnumParam::new("Oversampling", mode),
+                ..ChannelStripParams::default()
+            };
+
+            let mut dsp = ChannelStripDsp::new();
+            init_test_smoothers(&params);
+            let latency = dsp.initialize(sr as f32, false, &params) as usize;
+
+            let len = 2048;
+            let mut orig_l = vec![0.0_f32; len];
+            let mut orig_r = vec![0.0_f32; len];
+            for i in 0..len {
+                let s = 0.5 * (2.0 * PI * 1000.0 * i as f64 / sr).sin() as f32
+                    + 0.2 * (2.0 * PI * 6500.0 * i as f64 / sr).sin() as f32;
+                orig_l[i] = s;
+                orig_r[i] = -0.7 * s;
+            }
+
+            let mut left = orig_l.clone();
+            let mut right = orig_r.clone();
+            dsp.process_stereo(&mut left, &mut right, &params);
+
+            for i in latency..len {
+                assert!(
+                    (left[i] - orig_l[i - latency]).abs() < 1.0e-6,
+                    "mix=0.0 mismatch L in {mode:?} at {i}"
+                );
+                assert!(
+                    (right[i] - orig_r[i - latency]).abs() < 1.0e-6,
+                    "mix=0.0 mismatch R in {mode:?} at {i}"
+                );
+            }
+
+            let in_rms = rms(&orig_l[..len - latency]);
+            let out_rms = rms(&left[latency..]);
+            let db_diff = 20.0 * (out_rms / in_rms).log10();
+            assert!(
+                db_diff.abs() < 1.0e-4,
+                "mix=0.0 RMS amplitude mismatch in {mode:?}: {db_diff:.6} dB"
+            );
+        }
     }
 }
