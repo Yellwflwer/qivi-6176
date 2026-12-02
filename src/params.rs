@@ -87,17 +87,17 @@ pub enum DynRouting {
     FetOnly,
     #[name = "LA-2A"]
     OptoOnly,
-    #[name = "1176 → 2A"]
+    #[name = "1176 -> 2A"]
     FetToOpto,
-    #[name = "2A → 1176"]
+    #[name = "2A -> 1176"]
     OptoToFet,
 }
 
 #[derive(Enum, PartialEq, Eq, Clone, Copy, Debug)]
 pub enum ChainOrder {
-    #[name = "PRE → EQ → DYN"]
+    #[name = "PRE -> EQ -> DYN"]
     PreEqDyn,
-    #[name = "PRE → DYN → EQ"]
+    #[name = "PRE -> DYN -> EQ"]
     PreDynEq,
 }
 

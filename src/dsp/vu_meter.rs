@@ -16,19 +16,20 @@ fn flush_denormal(x: f64) -> f64 {
 
 /// Standard ANSI/IEC analog VU meter ballistics (~300 ms integration time to 99% of 0 VU).
 ///
-/// Uses a two-stage cascaded envelope (RMS power detector + mechanical needle inertia)
-/// calibrated against `headroom_db` so a signal at `headroom_db` RMS reads `0.0 VU`.
-/// Also supports Gain Reduction (`VuMode::GainReduction`) ballistics ready for Phase 3.
+/// Uses a two-stage cascaded envelope (RMS/integrator + mechanical needle damping)
+/// calibrated so an internal `0 VU` (`1.0` RMS in calibrated space) reads `0.0 VU` in `OUT`
+/// mode, and `0.0 dB` gain reduction rests at `0.0 VU` in `GR` mode.
 #[derive(Debug, Clone)]
 pub struct VuBallistics {
     sample_rate: f64,
-    /// Stage 1: RMS / rectifier integration (~65 ms tau -> ~99% in 300 ms).
+    /// Stage 1: RMS / GR integration (~65 ms tau -> ~99% in 300 ms).
     rms_alpha: f64,
     /// Stage 2: Mechanical needle damping (~45 ms tau for smooth inertia).
     needle_alpha: f64,
 
     rms_sq_state: f64,
     needle_out_vu: f64,
+    gr_stage1: f64,
     needle_gr_db: f64,
 }
 
@@ -40,6 +41,7 @@ impl Default for VuBallistics {
             needle_alpha: 0.0,
             rms_sq_state: 0.0,
             needle_out_vu: VU_MIN_DB as f64,
+            gr_stage1: 0.0,
             needle_gr_db: 0.0,
         };
         s.set_sample_rate(48_000.0);
@@ -60,18 +62,18 @@ impl VuBallistics {
     pub fn reset(&mut self) {
         self.rms_sq_state = 0.0;
         self.needle_out_vu = VU_MIN_DB as f64;
+        self.gr_stage1 = 0.0;
         self.needle_gr_db = 0.0;
     }
 
-    /// Feeds one stereo output sample and current gain reduction (in dB, <= 0.0),
-    /// returning the smoothed VU value (in dB relative to 0 VU) for the selected `VuMode`.
+    /// Feeds one stereo pair already scaled into calibrated `0 VU = 1.0` internal space,
+    /// along with instantaneous gain reduction (`gr_db <= 0.0`), updating ~300 ms ballistics.
     #[inline]
-    pub fn process_sample(
+    pub fn process_calibrated_sample(
         &mut self,
         left: f32,
         right: f32,
         gr_db: f32,
-        headroom_db: f32,
         mode: VuMode,
     ) -> f32 {
         let l = if left.is_finite() { left as f64 } else { 0.0 };
@@ -83,8 +85,9 @@ impl VuBallistics {
         );
 
         let rms = self.rms_sq_state.sqrt();
+        // In calibrated space (0 VU = 1.0 RMS = headroom_db dBFS), 20*log10(rms) is already in VU.
         let raw_vu_db = if rms > 1.0e-6 {
-            (20.0 * rms.log10() - headroom_db as f64).clamp(VU_MIN_DB as f64, VU_MAX_DB as f64)
+            (20.0 * rms.log10()).clamp(VU_MIN_DB as f64, VU_MAX_DB as f64)
         } else {
             VU_MIN_DB as f64
         };
@@ -97,8 +100,10 @@ impl VuBallistics {
         } else {
             0.0
         };
+        self.gr_stage1 =
+            flush_denormal(self.gr_stage1 + self.rms_alpha * (target_gr - self.gr_stage1));
         self.needle_gr_db = flush_denormal(
-            self.needle_gr_db + self.needle_alpha * (target_gr - self.needle_gr_db),
+            self.needle_gr_db + self.needle_alpha * (self.gr_stage1 - self.needle_gr_db),
         );
 
         match mode {

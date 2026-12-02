@@ -45,14 +45,21 @@ jobs:
           if (-not (Test-Path $bundlePath)) {
             throw "Expected VST3 bundle not found at $bundlePath"
           }
-          New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Compress-Archive -Path $bundlePath -DestinationPath "dist/QIVI-6176-windows-x86_64-vst3.zip" -Force
+          if (-not (Test-Path "install_vst3.bat")) {
+            throw "Expected installer script not found at install_vst3.bat"
+          }
+          $stageDir = "dist/win-stage"
+          Remove-Item -Recurse -Force $stageDir -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
+          Copy-Item -Recurse -Force $bundlePath "$stageDir/$env:PLUGIN_NAME.vst3"
+          Copy-Item -Force "install_vst3.bat" "$stageDir/install_vst3.bat"
+          Compress-Archive -Path "$stageDir/*" -DestinationPath "dist/qivi_6176-windows-x64.zip" -Force
 
       - name: Upload Windows VST3 artifact
         uses: actions/upload-artifact@v4
         with:
-          name: QIVI-6176-windows-x86_64-vst3
-          path: dist/QIVI-6176-windows-x86_64-vst3.zip
+          name: qivi_6176-windows-x64
+          path: dist/qivi_6176-windows-x64.zip
           if-no-files-found: error
 
   build-macos-universal:
@@ -111,13 +118,17 @@ jobs:
 
       - name: Package macOS Universal VST3 artifact
         run: |
-          ditto -c -k --sequesterRsrc --keepParent \
-            "dist/${PLUGIN_NAME}.vst3" \
-            "dist/QIVI-6176-macos-universal-vst3.zip"
+          cp install_vst3.command dist/install_vst3.command
+          chmod +x dist/install_vst3.command
+          (
+            cd dist
+            rm -f qivi_6176-macos-universal.zip
+            zip -r -y qivi_6176-macos-universal.zip "${PLUGIN_NAME}.vst3" install_vst3.command
+          )
 
       - name: Upload macOS Universal VST3 artifact
         uses: actions/upload-artifact@v4
         with:
-          name: QIVI-6176-macos-universal-vst3
-          path: dist/QIVI-6176-macos-universal-vst3.zip
+          name: qivi_6176-macos-universal
+          path: dist/qivi_6176-macos-universal.zip
           if-no-files-found: error

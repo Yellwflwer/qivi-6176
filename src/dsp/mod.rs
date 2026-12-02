@@ -1,3 +1,6 @@
+pub mod comp_1176;
+pub mod comp_la2a;
+pub mod dynamics;
 pub mod eq_610b;
 pub mod oversampling;
 pub mod preamp_610b;
@@ -5,6 +8,9 @@ pub mod vu_meter;
 
 use crate::params::{ChainOrder, ChannelMode, ChannelStripParams};
 
+use comp_1176::FetParams;
+use comp_la2a::OptoParams;
+use dynamics::{DynamicsOut, DynamicsParams, DynamicsSection};
 use eq_610b::Eq610B;
 use oversampling::{DryDelayLine, OversamplingFactor, StereoOversampler, OS_CHUNK_SIZE};
 use preamp_610b::{ln_cosh, Preamp610B};
@@ -107,16 +113,21 @@ impl OutputSoftClipper {
 pub struct BlockTelemetry {
     pub fet_vu_db: f32,
     pub opto_vu_db: f32,
+    #[allow(dead_code)]
+    pub fet_gr_db: f32,
+    #[allow(dead_code)]
+    pub opto_gr_db: f32,
     pub latency_samples: u32,
     pub latency_changed: bool,
 }
 
-/// Complete Phase 2 QIVI 6176 channel strip DSP engine.
+/// Complete Phase 3 QIVI 6176 channel strip DSP engine.
 ///
 /// Signal chain:
 /// `Input` -> `ChannelMode Encode` -> `Calibration` -> `Oversampling [610-B Preamp <->
-/// 610-B EQ, with Dynamics slot per chain_order]` -> `Inverse Calibration` ->
-/// `Output Soft Clipper (ADAA)` -> `ChannelMode Decode` -> `Phase-Aligned Mix`.
+/// 610-B EQ <-> Dynamics (1176LN & LA-2A per chain_order & dyn_mode)]` ->
+/// `Inverse Calibration` -> `Output Soft Clipper (ADAA)` -> `ChannelMode Decode` ->
+/// `Phase-Aligned Mix`.
 pub struct ChannelStripDsp {
     base_sample_rate: f64,
     is_offline: bool,
@@ -128,6 +139,7 @@ pub struct ChannelStripDsp {
 
     preamp: [Preamp610B; 2],
     eq: [Eq610B; 2],
+    dynamics: DynamicsSection,
     soft_clipper: [OutputSoftClipper; 2],
 
     fet_vu: VuBallistics,
@@ -151,6 +163,7 @@ impl ChannelStripDsp {
             ms_bypass_delay: DryDelayLine::new(),
             preamp: [Preamp610B::default(), Preamp610B::default()],
             eq: [Eq610B::default(), Eq610B::default()],
+            dynamics: DynamicsSection::default(),
             soft_clipper: [OutputSoftClipper::default(), OutputSoftClipper::default()],
             fet_vu: VuBallistics::default(),
             opto_vu: VuBallistics::default(),
@@ -186,6 +199,7 @@ impl ChannelStripDsp {
         self.preamp[1].reset();
         self.eq[0].reset();
         self.eq[1].reset();
+        self.dynamics.reset();
         self.soft_clipper[0].reset();
         self.soft_clipper[1].reset();
         self.fet_vu.reset();
@@ -213,6 +227,7 @@ impl ChannelStripDsp {
             );
             self.soft_clipper[ch].snap_enabled(soft_clip);
         }
+        self.dynamics.snap_mode(params.dyn_mode.value());
     }
 
     fn update_rates_and_delays(&mut self, factor: OversamplingFactor) {
@@ -229,6 +244,7 @@ impl ChannelStripDsp {
             self.soft_clipper[ch].set_sample_rate(self.base_sample_rate);
         }
 
+        self.dynamics.set_sample_rate(os_sr);
         self.fet_vu.set_sample_rate(self.base_sample_rate);
         self.opto_vu.set_sample_rate(self.base_sample_rate);
     }
@@ -261,6 +277,7 @@ impl ChannelStripDsp {
         let ch_mode = params.ch_mode.value();
         if ch_mode != self.last_channel_mode {
             self.ms_bypass_delay.reset();
+            self.dynamics.reset();
             self.last_channel_mode = ch_mode;
         }
 
@@ -273,7 +290,12 @@ impl ChannelStripDsp {
         let eq_low_freq = params.eq_low_freq.value();
         let eq_high_freq = params.eq_high_freq.value();
         let eq_low_cut = params.eq_low_cut.value();
+
+        let fet_ratio = params.fet_ratio.value();
+        let opto_mode = params.opto_mode.value();
+        let dyn_mode = params.dyn_mode.value();
         let chain_order = params.chain_order.value();
+        let sc_hpf = params.sc_hpf.value();
         let soft_clip_on = params.soft_clip.value();
         let fet_meter_mode = params.fet_meter.value();
         let opto_meter_mode = params.opto_meter.value();
@@ -281,6 +303,9 @@ impl ChannelStripDsp {
         // Raw targets for Stepped EQ mode (quantized to 1.5 dB BEFORE smoothing in Eq610B)
         let raw_low_gain_db = params.eq_low_gain.value();
         let raw_high_gain_db = params.eq_high_gain.value();
+
+        let mut last_fet_gr = 0.0_f32;
+        let mut last_opto_gr = 0.0_f32;
 
         let mut offset = 0;
         while offset < total_len {
@@ -291,8 +316,16 @@ impl ChannelStripDsp {
             let mut pre_level_buf = [0.0_f32; OS_CHUNK_SIZE];
             let mut eq_low_buf = [0.0_f32; OS_CHUNK_SIZE];
             let mut eq_high_buf = [0.0_f32; OS_CHUNK_SIZE];
-            let mut headroom_buf = [0.0_f32; OS_CHUNK_SIZE];
-            let mut cal_in_buf = [1.0_f32; OS_CHUNK_SIZE];
+
+            let mut fet_in_buf = [0.0_f32; OS_CHUNK_SIZE];
+            let mut fet_out_buf = [0.0_f32; OS_CHUNK_SIZE];
+            let mut fet_atk_buf = [3.0_f32; OS_CHUNK_SIZE];
+            let mut fet_rel_buf = [5.0_f32; OS_CHUNK_SIZE];
+
+            let mut opto_gain_buf = [35.0_f32; OS_CHUNK_SIZE];
+            let mut opto_pr_buf = [0.0_f32; OS_CHUNK_SIZE];
+            let mut opto_emp_buf = [0.0_f32; OS_CHUNK_SIZE];
+
             let mut cal_out_buf = [1.0_f32; OS_CHUNK_SIZE];
             let mut mix_buf = [1.0_f32; OS_CHUNK_SIZE];
 
@@ -300,6 +333,14 @@ impl ChannelStripDsp {
             let mut dry_delayed_r = [0.0_f32; OS_CHUNK_SIZE];
             let mut ch0 = [0.0_f32; OS_CHUNK_SIZE];
             let mut ch1 = [0.0_f32; OS_CHUNK_SIZE];
+
+            // Decimated per-base-sample dynamics telemetry for VU ballistics
+            let mut dyn_fet_gr = [0.0_f32; OS_CHUNK_SIZE];
+            let mut dyn_fet_out0 = [0.0_f32; OS_CHUNK_SIZE];
+            let mut dyn_fet_out1 = [0.0_f32; OS_CHUNK_SIZE];
+            let mut dyn_opto_gr = [0.0_f32; OS_CHUNK_SIZE];
+            let mut dyn_opto_out0 = [0.0_f32; OS_CHUNK_SIZE];
+            let mut dyn_opto_out1 = [0.0_f32; OS_CHUNK_SIZE];
 
             for i in 0..chunk_len {
                 let in_l = left[offset + i];
@@ -310,7 +351,6 @@ impl ChannelStripDsp {
                 pre_level_buf[i] = params.pre_level.smoothed.next();
                 let smoothed_eq_low = params.eq_low_gain.smoothed.next();
                 let smoothed_eq_high = params.eq_high_gain.smoothed.next();
-                // In stepped mode, pass unsmoothed raw value so Eq610B snaps to 1.5 dB BEFORE smoothing
                 eq_low_buf[i] = if eq_stepped {
                     raw_low_gain_db
                 } else {
@@ -322,10 +362,17 @@ impl ChannelStripDsp {
                     smoothed_eq_high
                 };
 
+                fet_in_buf[i] = params.fet_input.smoothed.next();
+                fet_out_buf[i] = params.fet_output.smoothed.next();
+                fet_atk_buf[i] = params.fet_attack.smoothed.next();
+                fet_rel_buf[i] = params.fet_release.smoothed.next();
+
+                opto_gain_buf[i] = params.opto_gain.smoothed.next();
+                opto_pr_buf[i] = params.opto_peak_red.smoothed.next();
+                opto_emp_buf[i] = params.opto_emphasis.smoothed.next();
+
                 let h_db = params.headroom_db.smoothed.next();
-                headroom_buf[i] = h_db;
                 let c_in = 10.0_f32.powf(-h_db / 20.0);
-                cal_in_buf[i] = c_in;
                 cal_out_buf[i] = 1.0 / c_in;
                 mix_buf[i] = params.mix.smoothed.next();
 
@@ -333,7 +380,7 @@ impl ChannelStripDsp {
                 dry_delayed_l[i] = self.dry_delay[0].process_sample(in_l);
                 dry_delayed_r[i] = self.dry_delay[1].process_sample(in_r);
 
-                // ChannelMode Encode + Calibration
+                // ChannelMode Encode + Calibration (0 VU = 1.0 RMS inside analog core)
                 match ch_mode {
                     ChannelMode::Stereo | ChannelMode::DualMono => {
                         ch0[i] = in_l * c_in;
@@ -349,24 +396,44 @@ impl ChannelStripDsp {
                         let m = 0.5 * (in_l + in_r);
                         let s = 0.5 * (in_l - in_r);
                         ch0[i] = m * c_in;
-                        // Side bypasses Preamp/EQ/SoftClip with phase-aligned delay
                         ch1[i] = self.ms_bypass_delay.process_sample(s);
                     }
                     ChannelMode::SideOnly => {
                         let m = 0.5 * (in_l + in_r);
                         let s = 0.5 * (in_l - in_r);
-                        // Mid bypasses Preamp/EQ/SoftClip with phase-aligned delay
                         ch0[i] = self.ms_bypass_delay.process_sample(m);
                         ch1[i] = s * c_in;
                     }
                 }
             }
 
-            // Oversampled analog block: 610-B Preamp <-> 610-B EQ (with Dynamics slot per chain_order)
+            let make_dyn_params = |b: usize| DynamicsParams {
+                dyn_mode,
+                fet: FetParams {
+                    input_db: fet_in_buf[b],
+                    output_db: fet_out_buf[b],
+                    attack: fet_atk_buf[b],
+                    release: fet_rel_buf[b],
+                    ratio: fet_ratio,
+                    sc_hpf,
+                },
+                opto: OptoParams {
+                    gain: opto_gain_buf[b],
+                    peak_red: opto_pr_buf[b],
+                    mode: opto_mode,
+                    emphasis: opto_emp_buf[b],
+                    sc_hpf,
+                },
+            };
+
+            // Oversampled analog block: 610-B Preamp -> (EQ <-> Dynamics per chain_order)
             match ch_mode {
                 ChannelMode::Stereo | ChannelMode::DualMono | ChannelMode::MidSide => {
+                    let linked = ch_mode == ChannelMode::Stereo;
                     let preamp = &mut self.preamp;
                     let eq = &mut self.eq;
+                    let dynamics = &mut self.dynamics;
+
                     self.oversampler.process_chunk(
                         &mut ch0[..chunk_len],
                         &mut ch1[..chunk_len],
@@ -377,21 +444,18 @@ impl ChannelStripDsp {
                                 let pl = pre_level_buf[b];
                                 let el = eq_low_buf[b];
                                 let eh = eq_high_buf[b];
+                                let dp = make_dyn_params(b);
 
-                                let mut s0 = os0[k];
-                                let mut s1 = os1[k];
-
-                                // 1. 610-B Preamp
-                                s0 = preamp[0].process_sample(
-                                    s0,
+                                let mut s0 = preamp[0].process_sample(
+                                    os0[k],
                                     pre_in,
                                     pg,
                                     pl,
                                     pre_auto_gain,
                                     pre_imp,
                                 );
-                                s1 = preamp[1].process_sample(
-                                    s1,
+                                let mut s1 = preamp[1].process_sample(
+                                    os1[k],
                                     pre_in,
                                     pg,
                                     pl,
@@ -399,8 +463,7 @@ impl ChannelStripDsp {
                                     pre_imp,
                                 );
 
-                                // 2. Reorderable EQ <-> Dynamics slot per chain_order
-                                match chain_order {
+                                let dout: DynamicsOut = match chain_order {
                                     ChainOrder::PreEqDyn => {
                                         s0 = eq[0].process_sample(
                                             s0,
@@ -422,12 +485,15 @@ impl ChannelStripDsp {
                                             eh,
                                             eq_low_cut,
                                         );
-                                        // Phase 3 Dynamics slot (1176LN / LA-2A) plugs in here
+                                        let d = dynamics.process_stereo(s0, s1, dp, linked);
+                                        s0 = d.out0;
+                                        s1 = d.out1;
+                                        d
                                     }
                                     ChainOrder::PreDynEq => {
-                                        // Phase 3 Dynamics slot (1176LN / LA-2A) plugs in here
+                                        let d = dynamics.process_stereo(s0, s1, dp, linked);
                                         s0 = eq[0].process_sample(
-                                            s0,
+                                            d.out0,
                                             eq_in,
                                             eq_stepped,
                                             eq_low_freq,
@@ -437,7 +503,7 @@ impl ChannelStripDsp {
                                             eq_low_cut,
                                         );
                                         s1 = eq[1].process_sample(
-                                            s1,
+                                            d.out1,
                                             eq_in,
                                             eq_stepped,
                                             eq_low_freq,
@@ -446,11 +512,20 @@ impl ChannelStripDsp {
                                             eh,
                                             eq_low_cut,
                                         );
+                                        d
                                     }
-                                }
+                                };
 
                                 os0[k] = s0;
                                 os1[k] = s1;
+
+                                // Decimate telemetry onto base sample index
+                                dyn_fet_gr[b] = dout.fet_gr_db;
+                                dyn_fet_out0[b] = dout.fet_out0;
+                                dyn_fet_out1[b] = dout.fet_out1;
+                                dyn_opto_gr[b] = dout.opto_gr_db;
+                                dyn_opto_out0[b] = dout.opto_out0;
+                                dyn_opto_out1[b] = dout.opto_out1;
                             }
                         },
                     );
@@ -458,10 +533,13 @@ impl ChannelStripDsp {
                 ChannelMode::MidOnly => {
                     let preamp = &mut self.preamp[0];
                     let eq = &mut self.eq[0];
+                    let dynamics = &mut self.dynamics;
+
                     self.oversampler
                         .process_mono_chunk(0, &mut ch0[..chunk_len], |os0, factor| {
                             for (k, sample) in os0.iter_mut().enumerate() {
                                 let b = k / factor;
+                                let dp = make_dyn_params(b);
                                 let mut s = preamp.process_sample(
                                     *sample,
                                     pre_in,
@@ -470,7 +548,8 @@ impl ChannelStripDsp {
                                     pre_auto_gain,
                                     pre_imp,
                                 );
-                                match chain_order {
+
+                                let dout = match chain_order {
                                     ChainOrder::PreEqDyn => {
                                         s = eq.process_sample(
                                             s,
@@ -482,12 +561,14 @@ impl ChannelStripDsp {
                                             eq_high_buf[b],
                                             eq_low_cut,
                                         );
-                                        // Phase 3 Dynamics slot
+                                        let d = dynamics.process_mono(0, s, dp);
+                                        s = d.out0;
+                                        d
                                     }
                                     ChainOrder::PreDynEq => {
-                                        // Phase 3 Dynamics slot
+                                        let d = dynamics.process_mono(0, s, dp);
                                         s = eq.process_sample(
-                                            s,
+                                            d.out0,
                                             eq_in,
                                             eq_stepped,
                                             eq_low_freq,
@@ -496,19 +577,30 @@ impl ChannelStripDsp {
                                             eq_high_buf[b],
                                             eq_low_cut,
                                         );
+                                        d
                                     }
-                                }
+                                };
                                 *sample = s;
+
+                                dyn_fet_gr[b] = dout.fet_gr_db;
+                                dyn_fet_out0[b] = dout.fet_out0;
+                                dyn_fet_out1[b] = dout.fet_out1;
+                                dyn_opto_gr[b] = dout.opto_gr_db;
+                                dyn_opto_out0[b] = dout.opto_out0;
+                                dyn_opto_out1[b] = dout.opto_out1;
                             }
                         });
                 }
                 ChannelMode::SideOnly => {
                     let preamp = &mut self.preamp[1];
                     let eq = &mut self.eq[1];
+                    let dynamics = &mut self.dynamics;
+
                     self.oversampler
                         .process_mono_chunk(1, &mut ch1[..chunk_len], |os1, factor| {
                             for (k, sample) in os1.iter_mut().enumerate() {
                                 let b = k / factor;
+                                let dp = make_dyn_params(b);
                                 let mut s = preamp.process_sample(
                                     *sample,
                                     pre_in,
@@ -517,7 +609,8 @@ impl ChannelStripDsp {
                                     pre_auto_gain,
                                     pre_imp,
                                 );
-                                match chain_order {
+
+                                let dout = match chain_order {
                                     ChainOrder::PreEqDyn => {
                                         s = eq.process_sample(
                                             s,
@@ -529,12 +622,14 @@ impl ChannelStripDsp {
                                             eq_high_buf[b],
                                             eq_low_cut,
                                         );
-                                        // Phase 3 Dynamics slot
+                                        let d = dynamics.process_mono(1, s, dp);
+                                        s = d.out0;
+                                        d
                                     }
                                     ChainOrder::PreDynEq => {
-                                        // Phase 3 Dynamics slot
+                                        let d = dynamics.process_mono(1, s, dp);
                                         s = eq.process_sample(
-                                            s,
+                                            d.out0,
                                             eq_in,
                                             eq_stepped,
                                             eq_low_freq,
@@ -543,9 +638,17 @@ impl ChannelStripDsp {
                                             eq_high_buf[b],
                                             eq_low_cut,
                                         );
+                                        d
                                     }
-                                }
+                                };
                                 *sample = s;
+
+                                dyn_fet_gr[b] = dout.fet_gr_db;
+                                dyn_fet_out0[b] = dout.fet_out0;
+                                dyn_fet_out1[b] = dout.fet_out1;
+                                dyn_opto_gr[b] = dout.opto_gr_db;
+                                dyn_opto_out0[b] = dout.opto_out0;
+                                dyn_opto_out1[b] = dout.opto_out1;
                             }
                         });
                 }
@@ -586,11 +689,22 @@ impl ChannelStripDsp {
                 left[offset + i] = out_l;
                 right[offset + i] = out_r;
 
-                // Update analog VU ballistics (GR = 0.0 in Phase 2; connected in Phase 3)
-                self.fet_vu
-                    .process_sample(out_l, out_r, 0.0, headroom_buf[i], fet_meter_mode);
-                self.opto_vu
-                    .process_sample(out_l, out_r, 0.0, headroom_buf[i], opto_meter_mode);
+                // Update ~300 ms ballistic VU #1 (1176LN) and VU #2 (LA-2A) in calibrated space
+                self.fet_vu.process_calibrated_sample(
+                    dyn_fet_out0[i],
+                    dyn_fet_out1[i],
+                    dyn_fet_gr[i],
+                    fet_meter_mode,
+                );
+                self.opto_vu.process_calibrated_sample(
+                    dyn_opto_out0[i],
+                    dyn_opto_out1[i],
+                    dyn_opto_gr[i],
+                    opto_meter_mode,
+                );
+
+                last_fet_gr = dyn_fet_gr[i];
+                last_opto_gr = dyn_opto_gr[i];
             }
 
             offset += chunk_len;
@@ -599,6 +713,8 @@ impl ChannelStripDsp {
         BlockTelemetry {
             fet_vu_db: self.fet_vu.current_value(fet_meter_mode),
             opto_vu_db: self.opto_vu.current_value(opto_meter_mode),
+            fet_gr_db: last_fet_gr,
+            opto_gr_db: last_opto_gr,
             latency_samples: self.current_latency_samples(),
             latency_changed,
         }
@@ -615,6 +731,8 @@ impl ChannelStripDsp {
         let mut last_telemetry = BlockTelemetry {
             fet_vu_db: self.fet_vu.current_value(params.fet_meter.value()),
             opto_vu_db: self.opto_vu.current_value(params.opto_meter.value()),
+            fet_gr_db: 0.0,
+            opto_gr_db: 0.0,
             latency_samples: self.current_latency_samples(),
             latency_changed: false,
         };
